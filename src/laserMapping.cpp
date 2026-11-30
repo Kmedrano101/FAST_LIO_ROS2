@@ -58,6 +58,8 @@
 #include <pcl/common/transforms.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
+#include <pcl/common/common.h>
+#include <unordered_set>
 #include <filesystem>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/imu.hpp>
@@ -83,6 +85,7 @@ double match_time = 0, solve_time = 0, solve_const_H_time = 0;
 int    kdtree_size_st = 0, kdtree_size_end = 0, add_point_size = 0, kdtree_delete_counter = 0;
 std::atomic<bool> runtime_pos_log{false};
 bool   pcd_save_en = false, time_sync_en = false, extrinsic_est_en = true, path_en = true;
+double pcd_voxel_size = 0.0;   // 0 = sin diezmar; solo afecta al mapa guardado
 bool   traj_save_en = false, async_debug = false;
 bool   s_plot_overflow_warned[2] = {false, false};
 bool   time_log_overflow_warned = false;
@@ -729,6 +732,45 @@ void map_incremental()
     kdtree_incremental_time = omp_get_wtime() - st_time;
 }
 
+// Diezma el mapa acumulado con una rejilla de voxel antes de escribirlo.
+// No se puede usar pcl::VoxelGrid: direcciona las celdas con un solo int32, de
+// modo que una hoja de 1 cm sobre un mapa de ~190 m desborda el indice y PCL
+// devuelve la nube SIN filtrar, solo con un aviso. Una clave de 64 bits no
+// tiene ese limite. Se conserva el primer punto de cada celda; el EKF no ve
+// nada de esto, solo afecta al fichero que se guarda.
+static size_t voxel_downsample_map(PointCloudXYZI::Ptr cloud, double leaf)
+{
+    if (leaf <= 0.0 || cloud->empty()) return cloud->size();
+
+    Eigen::Vector4f min_p, max_p;
+    pcl::getMinMax3D(*cloud, min_p, max_p);
+    const double inv  = 1.0 / leaf;
+    const double span = std::max({max_p[0] - min_p[0],
+                                  max_p[1] - min_p[1],
+                                  max_p[2] - min_p[2]});
+    // 21 bits por eje: 2^21 celdas, unos 21 km con hoja de 1 cm.
+    if (!(span * inv < double(1 << 21))) return cloud->size();
+
+    std::unordered_set<uint64_t> occupied;
+    occupied.reserve(cloud->size());   // el tamano final, para no rehashear
+    size_t kept = 0;
+    for (size_t i = 0; i < cloud->size(); ++i)
+    {
+        const auto &pt = cloud->points[i];
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+        const uint64_t cx = uint64_t((pt.x - min_p[0]) * inv);
+        const uint64_t cy = uint64_t((pt.y - min_p[1]) * inv);
+        const uint64_t cz = uint64_t((pt.z - min_p[2]) * inv);
+        if (occupied.insert((cx << 42) | (cy << 21) | cz).second)
+            cloud->points[kept++] = pt;
+    }
+    cloud->points.resize(kept);
+    cloud->width  = kept;
+    cloud->height = 1;
+    cloud->is_dense = true;
+    return kept;
+}
+
 PointCloudXYZI::Ptr pcl_wait_pub(new PointCloudXYZI());
 PointCloudXYZI::Ptr pcl_wait_save(new PointCloudXYZI());
 void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull)
@@ -1301,6 +1343,7 @@ private:
         this->declare_parameter<string>("pcd_save.pcd_file_name", "pointclouds.pcd");
         this->declare_parameter<int>("pcd_save.interval", -1);
         this->declare_parameter<bool>("pcd_save.reset_after_save", true);
+        this->declare_parameter<double>("pcd_save.voxel_size", 0.0);
         this->declare_parameter<vector<double>>("mapping.extrinsic_T_1", vector<double>());
         this->declare_parameter<vector<double>>("mapping.extrinsic_R_1", vector<double>());
         this->declare_parameter<vector<double>>("mapping.extrinsic_T_2", vector<double>());
@@ -1378,6 +1421,7 @@ private:
         this->get_parameter_or<bool>("pcd_save.pcd_save_en", pcd_save_en, false);
         this->get_parameter_or<string>("pcd_save.pcd_file_name", pcd_file_name, "pointclouds.pcd");
         this->get_parameter_or<int>("pcd_save.interval", pcd_save_interval, -1);
+        this->get_parameter_or<double>("pcd_save.voxel_size", pcd_voxel_size, 0.0);
         this->get_parameter_or<vector<double>>("mapping.extrinsic_T_1", extrinT, vector<double>());
         this->get_parameter_or<vector<double>>("mapping.extrinsic_R_1", extrinR, vector<double>());
         this->get_parameter_or<vector<double>>("mapping.extrinsic_T_2", extrinT2, vector<double>());
@@ -1845,7 +1889,20 @@ private:
             return;
         }
 
-        RCLCPP_INFO(this->get_logger(), "Saving map to %s (%zu points)...", target.c_str(), point_count);
+        // Diezmado opcional antes de escribir: el acumulador guarda feats_undistort
+        // en crudo, mucho mas denso que el mapa de 0,2 m que usa el propio EKF.
+        // Se filtra en el sitio, de modo que tambien libera memoria del acumulador.
+        size_t saved_count = point_count;
+        if (pcd_voxel_size > 0.0)
+        {
+            saved_count = voxel_downsample_map(pcl_wait_save, pcd_voxel_size);
+            RCLCPP_INFO(this->get_logger(),
+                        "Voxel %.3f m: %zu -> %zu points (-%.1f%%)",
+                        pcd_voxel_size, point_count, saved_count,
+                        point_count ? 100.0 * (1.0 - double(saved_count) / double(point_count)) : 0.0);
+        }
+
+        RCLCPP_INFO(this->get_logger(), "Saving map to %s (%zu points)...", target.c_str(), saved_count);
 
         int ret = -1;
         try
@@ -1877,7 +1934,7 @@ private:
         }
 
         res->success = true;
-        res->message = target + " (" + to_string(point_count) + " points)";
+        res->message = target + " (" + to_string(saved_count) + " points)";
     }
 
     // Member callback for standard PointCloud2 messages - LiDAR 1
@@ -2279,6 +2336,12 @@ int main(int argc, char** argv)
         string timestamped_name = generate_timestamp_filename(pcd_file_name);
         string all_points_dir(string(string(ROOT_DIR) + "PCD/") + timestamped_name);
         pcl::PCDWriter pcd_writer;
+        if (pcd_voxel_size > 0.0)
+        {
+            const size_t before = pcl_wait_save->size();
+            const size_t after  = voxel_downsample_map(pcl_wait_save, pcd_voxel_size);
+            cout << "Voxel " << pcd_voxel_size << " m: " << before << " -> " << after << " points" << endl;
+        }
         cout << "Map saved to " << all_points_dir << " (" << pcl_wait_save->size() << " points)" << endl;
         pcd_writer.writeBinary(prepare_pcd_path(all_points_dir), *pcl_wait_save);
     }

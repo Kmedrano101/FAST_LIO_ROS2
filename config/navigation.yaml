@@ -124,6 +124,11 @@
       interval: -1
       reset_after_save: true             # Clear the accumulator on /map_save so
                                          # each recording session gets its own map
+      voxel_size: 0.01                   # Decimate ONLY the saved map: 1cm voxel
+                                         # -> -29.5% points (measured on
+                                         # O_D2_T1_nav_run1). The EKF never sees
+                                         # this; it keeps working on the 0.2m
+                                         # grid above. 0.0 disables it.
 
     # ==========================================================================
     # IMU TRANSFORM - Matches driver extrinsics (roll=90, yaw=180)
